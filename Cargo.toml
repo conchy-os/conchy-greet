@@ -1,0 +1,38 @@
+[package]
+name = "conchy-greet"
+version = "0.1.0"
+edition = "2021"
+description = "Wayland layer-shell greeter for greetd on Conchy OS"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/conchy-os/conchy-greet"
+
+[[bin]]
+name = "conchy-greet"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+conchy-lock-ui = { path = "../conchy-lock/crates/ui" }
+cosmic-text = "0.14"
+kdl = "4.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+smithay-client-toolkit = "0.20"
+tiny-skia = "0.11"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+wayland-client = "0.31"
+xkbcommon = { version = "0.8", features = ["wayland"] }
+zbus = "5"
+zeroize = "1"
+
+[dev-dependencies]
+tempfile = "3"
+zbus = { version = "5", features = ["p2p"] }
+
+[profile.dev]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
