@@ -1,0 +1,11 @@
+#%PAM-1.0
+# PAM service template for greetd on Conchy OS (install to /etc/pam.d/greetd).
+# Tries fingerprint authentication via fprintd first; falls back cleanly to
+# password authentication via pam_unix.so when no fingerprint reader or
+# enrolled print is available, or if fingerprint verification fails.
+auth        sufficient  pam_fprintd.so
+auth        required    pam_unix.so try_first_pass nullok
+account     required    pam_unix.so
+password    required    pam_unix.so
+session     required    pam_unix.so
+session     optional    pam_elogind.so

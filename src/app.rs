@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Result};
 use conchy_lock_ui::{
     background, clock_strings, render_frame_xrgb, Background, LockConfig, Palette, PasswordInput,
-    RgbaImage, Scene, SceneOptions,
+    RgbaImage, Scene, SceneOptions, StatusHint,
 };
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
@@ -49,7 +49,7 @@ use smithay_client_toolkit::{
 use tiny_skia::{Pixmap, PixmapPaint, Transform};
 
 use crate::chrome::{composite_bar_xrgb, ChromeAction, ChromeRenderer, ChromeState, LogicalRect};
-use crate::greetd::{self, AuthOutcome};
+use crate::greetd::{self, AuthEvent, AuthOutcome};
 use crate::keymap::LayoutTracker;
 use crate::power::{self, PowerAction};
 use crate::state::{default_state_path, load_state, save_state, GreeterState};
@@ -117,7 +117,7 @@ struct GreetApp {
     layouts: LayoutTracker,
     state_path: std::path::PathBuf,
 
-    auth_tx: channel::Sender<AuthOutcome>,
+    auth_tx: channel::Sender<AuthEvent>,
     power_tx: channel::Sender<PowerOutcome>,
 
     exit: bool,
@@ -160,7 +160,7 @@ pub fn run(opts: Options) -> Result<()> {
     let mut layouts = LayoutTracker::default();
     layouts.refresh_from_wm();
 
-    let (auth_tx, auth_rx) = channel::channel::<AuthOutcome>();
+    let (auth_tx, auth_rx) = channel::channel::<AuthEvent>();
     loop_handle
         .insert_source(auth_rx, |ev, _, app| {
             if let ChannelEvent::Msg(res) = ev {
@@ -473,6 +473,7 @@ impl GreetApp {
         self.user_idx = (self.user_idx + 1) % self.users.len();
         self.input.clear();
         self.input.ui_mut().message = None;
+        self.input.set_hint(None);
         let u = self.users[self.user_idx].clone();
         let label = u.label().to_owned();
         self.scene.set_user(label, u.avatar);
@@ -555,36 +556,65 @@ impl GreetApp {
     }
 
     fn submit(&mut self) {
-        let Some(pw) = self.input.begin_submit(Instant::now()) else {
+        let now = Instant::now();
+        let demo = self.demo && std::env::var_os("GREETD_SOCK").is_none();
+        let pw = if let Some(pw) = self.input.begin_submit(now) {
+            Some(pw)
+        } else if !demo && self.input.begin_empty_submit(now) {
+            // Allow Enter on an empty password pill to trigger fingerprint / passwordless PAM.
+            self.input
+                .set_hint(Some(StatusHint::info("Checking fingerprint…")));
+            None
+        } else {
             return;
         };
+
         let username = self.current_user().username.clone();
         let session = self.current_session().clone();
         let cmd = session.cmd.clone();
         let env = build_session_env(&session);
         let tx = self.auth_tx.clone();
-        let demo = self.demo && std::env::var_os("GREETD_SOCK").is_none();
 
         std::thread::spawn(move || {
             let outcome = if demo {
                 std::thread::sleep(Duration::from_millis(250));
-                if *pw == "demo" {
+                if pw.as_deref().map(String::as_str) == Some("demo") {
                     AuthOutcome::Started
                 } else {
                     AuthOutcome::Denied("Incorrect password (demo accepts \"demo\")".to_owned())
                 }
             } else {
-                greetd::authenticate_and_start(None, &username, pw, cmd, env)
+                let prompt_tx = tx.clone();
+                greetd::authenticate_and_start_with_progress(
+                    None,
+                    &username,
+                    pw,
+                    cmd,
+                    env,
+                    move |prompt| {
+                        let _ = prompt_tx.send(AuthEvent::Prompt(prompt));
+                    },
+                )
             };
-            let _ = tx.send(outcome);
+            let _ = tx.send(AuthEvent::Finished(outcome));
         });
         self.redraw_all();
     }
 
-    fn on_auth(&mut self, r: AuthOutcome) {
+    fn on_auth(&mut self, ev: AuthEvent) {
         let now = Instant::now();
-        match r {
-            AuthOutcome::Started => {
+        match ev {
+            AuthEvent::Prompt(prompt) => {
+                let hint = if prompt.is_error {
+                    StatusHint::warn(prompt.message)
+                } else {
+                    StatusHint::info(prompt.message)
+                };
+                if self.input.set_hint(Some(hint)) {
+                    self.redraw_all();
+                }
+            }
+            AuthEvent::Finished(AuthOutcome::Started) => {
                 save_state(
                     &self.state_path,
                     &GreeterState {
@@ -592,16 +622,31 @@ impl GreetApp {
                         last_session: Some(self.current_session().id.clone()),
                     },
                 );
+                self.input.set_hint(None);
                 self.input.finish_success(now);
                 self.redraw_all();
                 self.exit = true;
             }
-            AuthOutcome::Denied(msg) => {
+            AuthEvent::Finished(AuthOutcome::PasswordRequired(reason)) => {
+                self.input.cancel_checking(now);
+                let hint = match reason {
+                    Some(msg) if greetd::is_fingerprint_message(&msg) => {
+                        StatusHint::warn(format!("{msg} — enter password"))
+                    }
+                    Some(msg) => StatusHint::info(msg),
+                    None => StatusHint::info("Enter password"),
+                };
+                self.input.set_hint(Some(hint));
+                self.redraw_all();
+            }
+            AuthEvent::Finished(AuthOutcome::Denied(msg)) => {
+                self.input.set_hint(None);
                 self.input.finish_failure(Some(msg), now);
                 self.redraw_all();
             }
-            AuthOutcome::Error(msg) => {
+            AuthEvent::Finished(AuthOutcome::Error(msg)) => {
                 tracing::error!("greetd error: {msg}");
+                self.input.set_hint(None);
                 self.input.finish_failure(Some(msg), now);
                 self.redraw_all();
             }

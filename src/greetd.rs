@@ -108,21 +108,57 @@ impl GreetdClient {
     }
 }
 
+/// Status or prompt message forwarded from PAM via `greetd` (`info` / `error`),
+/// such as `pam_fprintd` touch/retry prompts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthPrompt {
+    pub message: String,
+    pub is_error: bool,
+    pub is_fingerprint: bool,
+}
+
+/// Events emitted by a `greetd` authentication worker to the UI loop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthEvent {
+    /// Live PAM status/prompt (e.g. "Place your right index finger on the fingerprint reader").
+    Prompt(AuthPrompt),
+    /// Final outcome of the login attempt.
+    Finished(AuthOutcome),
+}
+
 /// Outcome of submitting a login attempt to `greetd`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthOutcome {
     /// Session started cleanly; `greetd` now expects the greeter to exit 0.
     Started,
+    /// PAM requested a password, but the attempt was initiated without one
+    /// (e.g. a fingerprint-first login fell through to `pam_unix.so`).
+    PasswordRequired(Option<String>),
     /// Invalid credentials (`error_type == auth_error`).
     Denied(String),
     /// Non-auth or socket failure.
     Error(String),
 }
 
+/// Returns `true` if a PAM `AuthMessage` appears to come from a fingerprint module
+/// such as `pam_fprintd.so`.
+pub fn is_fingerprint_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("finger")
+        || lower.contains("fprint")
+        || lower.contains("swipe")
+        || lower.contains("biometric")
+}
+
+fn normalize_pam_message(msg: &str) -> String {
+    msg.trim().trim_end_matches(':').trim().to_owned()
+}
+
 /// Authenticates `username` with `password` and starts `cmd` with `env`.
 ///
 /// Opens a fresh connection per attempt (matching `greetd`'s recommendation
 /// to close/cancel cleanly after failed PAM attempts).
+#[cfg(test)]
 pub fn authenticate_and_start(
     sock_path: Option<&Path>,
     username: &str,
@@ -130,6 +166,23 @@ pub fn authenticate_and_start(
     cmd: Vec<String>,
     env: Vec<String>,
 ) -> AuthOutcome {
+    authenticate_and_start_with_progress(sock_path, username, Some(password), cmd, env, |_| {})
+}
+
+/// Authenticates `username` (optionally with `password`, or `None` for
+/// fingerprint/passwordless login) while streaming PAM `info`/`error` prompts
+/// to `on_prompt` as they arrive.
+pub fn authenticate_and_start_with_progress<F>(
+    sock_path: Option<&Path>,
+    username: &str,
+    password: Option<Zeroizing<String>>,
+    cmd: Vec<String>,
+    env: Vec<String>,
+    mut on_prompt: F,
+) -> AuthOutcome
+where
+    F: FnMut(AuthPrompt),
+{
     let client = match sock_path {
         Some(p) => GreetdClient::connect(p),
         None => GreetdClient::connect_env(),
@@ -145,9 +198,11 @@ pub fn authenticate_and_start(
     };
 
     let mut sent_password = false;
+    let mut last_prompt: Option<String> = None;
     loop {
         match resp {
             Response::Success => {
+                drop(password);
                 return match client.send(&Request::StartSession { cmd, env }) {
                     Ok(Response::Success) => AuthOutcome::Started,
                     Ok(Response::Error {
@@ -177,6 +232,7 @@ pub fn authenticate_and_start(
                 error_type: ErrorType::AuthError,
                 description,
             } => {
+                drop(password);
                 client.cancel_quietly();
                 let msg = if description.is_empty() {
                     "Incorrect password".to_owned()
@@ -186,6 +242,7 @@ pub fn authenticate_and_start(
                 return AuthOutcome::Denied(msg);
             }
             Response::Error { description, .. } => {
+                drop(password);
                 client.cancel_quietly();
                 return AuthOutcome::Error(description);
             }
@@ -195,7 +252,12 @@ pub fn authenticate_and_start(
             } => {
                 let answer = match auth_message_type {
                     AuthMessageType::Secret | AuthMessageType::Visible => {
+                        let Some(pw) = password.as_ref() else {
+                            client.cancel_quietly();
+                            return AuthOutcome::PasswordRequired(last_prompt);
+                        };
                         if sent_password {
+                            drop(password);
                             client.cancel_quietly();
                             return AuthOutcome::Denied(if auth_message.is_empty() {
                                 "Authentication failed".to_owned()
@@ -204,13 +266,27 @@ pub fn authenticate_and_start(
                             });
                         }
                         sent_password = true;
-                        Some(password.as_str())
+                        Some(pw.as_str())
                     }
-                    AuthMessageType::Info | AuthMessageType::Error => None,
+                    AuthMessageType::Info | AuthMessageType::Error => {
+                        let text = normalize_pam_message(&auth_message);
+                        if !text.is_empty() {
+                            let is_error = auth_message_type == AuthMessageType::Error;
+                            let is_fingerprint = is_fingerprint_message(&text);
+                            last_prompt = Some(text.clone());
+                            on_prompt(AuthPrompt {
+                                message: text,
+                                is_error,
+                                is_fingerprint,
+                            });
+                        }
+                        None
+                    }
                 };
                 resp = match client.send(&Request::PostAuthMessageResponse { response: answer }) {
                     Ok(r) => r,
                     Err(e) => {
+                        drop(password);
                         client.cancel_quietly();
                         return AuthOutcome::Error(format!("auth response failed: {e:#}"));
                     }
@@ -367,5 +443,183 @@ mod tests {
         );
         assert_eq!(res, AuthOutcome::Started);
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn fingerprint_retry_prompts_stream_and_succeed_without_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("greetd.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let srv = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let r1 = read_msg(&mut s);
+            assert_eq!(r1["type"], "create_session");
+            write_json(
+                &mut s,
+                serde_json::json!({
+                    "type": "auth_message",
+                    "auth_message_type": "info",
+                    "auth_message": "Place your right index finger on the fingerprint reader"
+                }),
+            );
+            let ack1 = read_msg(&mut s);
+            assert_eq!(ack1["type"], "post_auth_message_response");
+            assert!(ack1.get("response").is_none());
+
+            write_json(
+                &mut s,
+                serde_json::json!({
+                    "type": "auth_message",
+                    "auth_message_type": "error",
+                    "auth_message": "Failed to match fingerprint"
+                }),
+            );
+            let ack2 = read_msg(&mut s);
+            assert_eq!(ack2["type"], "post_auth_message_response");
+            assert!(ack2.get("response").is_none());
+
+            write_json(
+                &mut s,
+                serde_json::json!({
+                    "type": "auth_message",
+                    "auth_message_type": "info",
+                    "auth_message": "Place your right index finger on the fingerprint reader again"
+                }),
+            );
+            let ack3 = read_msg(&mut s);
+            assert_eq!(ack3["type"], "post_auth_message_response");
+            write_json(&mut s, serde_json::json!({ "type": "success" }));
+
+            let start = read_msg(&mut s);
+            assert_eq!(start["type"], "start_session");
+            write_json(&mut s, serde_json::json!({ "type": "success" }));
+        });
+
+        let mut prompts = Vec::new();
+        let res = authenticate_and_start_with_progress(
+            Some(&sock),
+            "alice",
+            None,
+            vec!["conchy-session".to_owned()],
+            vec![],
+            |p| prompts.push(p),
+        );
+        assert_eq!(res, AuthOutcome::Started);
+        assert_eq!(prompts.len(), 3);
+        assert!(prompts[0].is_fingerprint && !prompts[0].is_error);
+        assert!(prompts[1].is_fingerprint && prompts[1].is_error);
+        assert_eq!(prompts[1].message, "Failed to match fingerprint");
+        assert!(prompts[2].is_fingerprint && !prompts[2].is_error);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn fingerprint_fallback_to_password_succeeds_when_password_provided() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("greetd.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let srv = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = read_msg(&mut s);
+            write_json(
+                &mut s,
+                serde_json::json!({
+                    "type": "auth_message",
+                    "auth_message_type": "error",
+                    "auth_message": "Failed to match fingerprint"
+                }),
+            );
+            let _ = read_msg(&mut s);
+            write_json(
+                &mut s,
+                serde_json::json!({
+                    "type": "auth_message",
+                    "auth_message_type": "secret",
+                    "auth_message": "Password:"
+                }),
+            );
+            let pw = read_msg(&mut s);
+            assert_eq!(pw["response"], "fallback-pw");
+            write_json(&mut s, serde_json::json!({ "type": "success" }));
+
+            let start = read_msg(&mut s);
+            assert_eq!(start["type"], "start_session");
+            write_json(&mut s, serde_json::json!({ "type": "success" }));
+        });
+
+        let mut prompts = Vec::new();
+        let res = authenticate_and_start_with_progress(
+            Some(&sock),
+            "alice",
+            Some(Zeroizing::new("fallback-pw".to_owned())),
+            vec!["conchy-session".to_owned()],
+            vec![],
+            |p| prompts.push(p),
+        );
+        assert_eq!(res, AuthOutcome::Started);
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].is_fingerprint && prompts[0].is_error);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn passwordless_fingerprint_attempt_falling_through_to_secret_cancels_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("greetd.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let srv = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = read_msg(&mut s);
+            write_json(
+                &mut s,
+                serde_json::json!({
+                    "type": "auth_message",
+                    "auth_message_type": "error",
+                    "auth_message": "Failed to match fingerprint"
+                }),
+            );
+            let _ = read_msg(&mut s);
+            write_json(
+                &mut s,
+                serde_json::json!({
+                    "type": "auth_message",
+                    "auth_message_type": "secret",
+                    "auth_message": "Password:"
+                }),
+            );
+            let cancel = read_msg(&mut s);
+            assert_eq!(cancel["type"], "cancel_session");
+            write_json(&mut s, serde_json::json!({ "type": "success" }));
+        });
+
+        let res = authenticate_and_start_with_progress(
+            Some(&sock),
+            "alice",
+            None,
+            vec!["conchy-session".to_owned()],
+            vec![],
+            |_| {},
+        );
+        assert_eq!(
+            res,
+            AuthOutcome::PasswordRequired(Some("Failed to match fingerprint".to_owned()))
+        );
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn detects_fingerprint_pam_messages() {
+        assert!(is_fingerprint_message(
+            "Place your right index finger on the fingerprint reader"
+        ));
+        assert!(is_fingerprint_message(
+            "Swipe your finger across the sensor"
+        ));
+        assert!(is_fingerprint_message("pam_fprintd: verification failed"));
+        assert!(!is_fingerprint_message("Password:"));
+        assert!(!is_fingerprint_message("Last login: today"));
     }
 }
