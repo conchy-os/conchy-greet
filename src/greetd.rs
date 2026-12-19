@@ -152,6 +152,7 @@ pub enum AuthOutcome {
 #[derive(Clone, Default)]
 pub struct CancelHandle {
     cancelled: Arc<AtomicBool>,
+    starting_session: Arc<AtomicBool>,
     stream: Arc<Mutex<Option<UnixStream>>>,
     sock_path: Arc<Mutex<Option<PathBuf>>>,
     use_env_sock: bool,
@@ -162,6 +163,7 @@ impl CancelHandle {
     pub fn for_env() -> Self {
         Self {
             cancelled: Arc::new(AtomicBool::new(false)),
+            starting_session: Arc::new(AtomicBool::new(false)),
             stream: Arc::new(Mutex::new(None)),
             sock_path: Arc::new(Mutex::new(None)),
             use_env_sock: true,
@@ -173,6 +175,7 @@ impl CancelHandle {
     pub fn for_socket(path: PathBuf) -> Self {
         Self {
             cancelled: Arc::new(AtomicBool::new(false)),
+            starting_session: Arc::new(AtomicBool::new(false)),
             stream: Arc::new(Mutex::new(None)),
             sock_path: Arc::new(Mutex::new(Some(path))),
             use_env_sock: false,
@@ -187,6 +190,17 @@ impl CancelHandle {
     /// Returns `true` once cancellation has been requested.
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Atomically transitions into the non-cancellable `StartSession` phase.
+    /// Returns `false` if cancellation was already requested before this point.
+    pub fn mark_starting_session(&self) -> bool {
+        let _guard = self.stream.lock().unwrap_or_else(|e| e.into_inner());
+        if self.cancelled.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.starting_session.store(true, Ordering::SeqCst);
+        true
     }
 
     fn attach_stream(&self, stream: Option<UnixStream>) {
@@ -220,21 +234,32 @@ impl CancelHandle {
 
     /// Marks the attempt cancelled and shuts down the active worker socket so any
     /// blocking read returns immediately.
-    pub fn mark_cancelled_and_shutdown(&self) {
-        self.cancelled.store(true, Ordering::SeqCst);
-        if let Ok(guard) = self.stream.lock() {
-            if let Some(stream) = guard.as_ref() {
-                let _ = stream.shutdown(Shutdown::Both);
-            }
+    ///
+    /// Returns `false` without shutting down the stream if `StartSession` has already
+    /// begun.
+    pub fn mark_cancelled_and_shutdown(&self) -> bool {
+        let guard = self.stream.lock().unwrap_or_else(|e| e.into_inner());
+        if self.starting_session.load(Ordering::SeqCst) {
+            return false;
         }
+        self.cancelled.store(true, Ordering::SeqCst);
+        if let Some(stream) = guard.as_ref() {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+        true
     }
 
     /// Cancels an in-flight attempt without blocking the UI thread: shuts down the
     /// worker's socket, queues a framed `cancel_session` request on the `greetd`
     /// socket so it precedes any subsequent `create_session`, and drains the reply
     /// on a short-lived background thread.
+    ///
+    /// Once `StartSession` has begun (`mark_starting_session()` succeeded), this is
+    /// a no-op so an accepted login is never aborted mid-handoff.
     pub fn cancel_async(&self) {
-        self.mark_cancelled_and_shutdown();
+        if !self.mark_cancelled_and_shutdown() {
+            return;
+        }
         if let Some(path) = self.resolve_sock_path() {
             match send_cancel_request(&path) {
                 Ok(mut stream) => {
@@ -431,7 +456,7 @@ where
         match resp {
             Response::Success => {
                 drop(password);
-                if cancel.is_cancelled() {
+                if !cancel.mark_starting_session() {
                     client.cancel_quietly();
                     return AuthOutcome::Cancelled;
                 }
@@ -937,5 +962,42 @@ mod tests {
         let outcome = worker.join().unwrap();
         assert_eq!(outcome, AuthOutcome::Cancelled);
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn cancel_async_is_noop_once_mark_starting_session_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("greetd.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let mut client = UnixStream::connect(&sock).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let cancel = CancelHandle::for_socket(sock.clone());
+        cancel.attach_stream(Some(client.try_clone().unwrap()));
+
+        assert!(cancel.mark_starting_session());
+        cancel.cancel_async();
+
+        // Must remain uncancelled.
+        assert!(!cancel.is_cancelled());
+
+        // Attached stream must remain open and usable.
+        client.write_all(b"ping").unwrap();
+        let mut buf = [0u8; 4];
+        server.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"ping");
+
+        // Must NOT have connected to send cancel_session.
+        let accept_err = listener
+            .accept()
+            .expect_err("cancel_async must not connect to greetd once StartSession has begun");
+        assert_eq!(accept_err.kind(), std::io::ErrorKind::WouldBlock);
+
+        // Conversely, once cancelled before StartSession, mark_starting_session must return false.
+        let cancelled_first = CancelHandle::for_socket(sock);
+        assert!(cancelled_first.mark_cancelled_and_shutdown());
+        assert!(!cancelled_first.mark_starting_session());
     }
 }
