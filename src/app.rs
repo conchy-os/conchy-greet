@@ -170,10 +170,13 @@ fn cancel_in_flight_auth(
     if input.ui().phase != Phase::Checking {
         return false;
     }
-    auth.gen = auth.gen.wrapping_add(1);
-    if let Some(handle) = auth.active.take() {
-        handle.cancel_async();
+    if let Some(handle) = auth.active.as_ref() {
+        if !handle.cancel_async() {
+            return false;
+        }
     }
+    auth.gen = auth.gen.wrapping_add(1);
+    auth.active = None;
     input.cancel_checking(now);
     input.ui_mut().message = None;
     input.set_hint(Some(StatusHint::info(
@@ -188,6 +191,14 @@ fn apply_auth_event(
     auth: &mut AuthSessionState,
     now: Instant,
 ) -> AuthUiEffect {
+    // Once greetd has accepted StartSession, always complete login handoff even
+    // if a concurrent cancellation tried to bump the generation counter.
+    if matches!(tagged.event, AuthEvent::Finished(AuthOutcome::Started)) {
+        auth.active = None;
+        input.set_hint(None);
+        input.finish_success(now);
+        return AuthUiEffect::Started;
+    }
     if tagged.gen != auth.gen {
         return AuthUiEffect::Ignored;
     }
@@ -1333,5 +1344,66 @@ mod tests {
             classify_key(&mut input, Keysym::Escape, None, now),
             KeyOutcome::Ignored
         );
+    }
+
+    #[test]
+    fn escape_after_start_session_does_not_abort_or_drop_started_event() {
+        let now = Instant::now();
+        let mut input = PasswordInput::new("12:00".into(), "Monday, 1 June".into(), now);
+        assert!(input.push_text("s3cr3t", now));
+        let _pw = input.begin_submit(now).expect("submitted password");
+        assert_eq!(input.ui().phase, Phase::Checking);
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("greetd.sock");
+        let cancel = greetd::CancelHandle::for_socket(sock);
+        assert!(cancel.mark_starting_session());
+
+        let mut auth = AuthSessionState {
+            gen: 7,
+            active: Some(cancel.clone()),
+        };
+
+        // Pressing Escape once StartSession has begun must not cancel UI state or bump gen.
+        assert!(!cancel_in_flight_auth(&mut input, &mut auth, now));
+        assert_eq!(auth.gen, 7);
+        assert!(auth.active.is_some());
+        assert_eq!(input.ui().phase, Phase::Checking);
+
+        // When StartSession finishes, the greeter still completes login handoff.
+        assert_eq!(
+            apply_auth_event(
+                TaggedAuthEvent {
+                    gen: 7,
+                    event: AuthEvent::Finished(AuthOutcome::Started),
+                },
+                &mut input,
+                &mut auth,
+                now,
+            ),
+            AuthUiEffect::Started
+        );
+        assert!(auth.active.is_none());
+        assert_eq!(input.ui().phase, Phase::Success);
+
+        // Defense-in-depth: even with a mismatched generation, AuthOutcome::Started still wins.
+        let mut input2 = PasswordInput::new("12:00".into(), "Monday, 1 June".into(), now);
+        let mut auth2 = AuthSessionState {
+            gen: 9,
+            active: None,
+        };
+        assert_eq!(
+            apply_auth_event(
+                TaggedAuthEvent {
+                    gen: 8,
+                    event: AuthEvent::Finished(AuthOutcome::Started),
+                },
+                &mut input2,
+                &mut auth2,
+                now,
+            ),
+            AuthUiEffect::Started
+        );
+        assert_eq!(input2.ui().phase, Phase::Success);
     }
 }

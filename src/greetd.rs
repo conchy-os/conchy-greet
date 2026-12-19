@@ -255,10 +255,10 @@ impl CancelHandle {
     /// on a short-lived background thread.
     ///
     /// Once `StartSession` has begun (`mark_starting_session()` succeeded), this is
-    /// a no-op so an accepted login is never aborted mid-handoff.
-    pub fn cancel_async(&self) {
+    /// a no-op and returns `false` so an accepted login is never aborted mid-handoff.
+    pub fn cancel_async(&self) -> bool {
         if !self.mark_cancelled_and_shutdown() {
-            return;
+            return false;
         }
         if let Some(path) = self.resolve_sock_path() {
             match send_cancel_request(&path) {
@@ -272,6 +272,7 @@ impl CancelHandle {
                 }
             }
         }
+        true
     }
 }
 
@@ -978,7 +979,7 @@ mod tests {
         cancel.attach_stream(Some(client.try_clone().unwrap()));
 
         assert!(cancel.mark_starting_session());
-        cancel.cancel_async();
+        assert!(!cancel.cancel_async());
 
         // Must remain uncancelled.
         assert!(!cancel.is_cancelled());
