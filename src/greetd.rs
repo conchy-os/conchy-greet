@@ -1,8 +1,14 @@
 //! `greetd` JSON IPC client (`$GREETD_SOCK`) with length-prefixed framing.
 
 use std::io::{Read, Write};
+use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
+use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -138,6 +144,152 @@ pub enum AuthOutcome {
     Denied(String),
     /// Non-auth or socket failure.
     Error(String),
+    /// Cancelled by the user while PAM/greetd was still in flight.
+    Cancelled,
+}
+
+/// Handle allowing the UI thread to cancel an in-flight `greetd` authentication attempt.
+#[derive(Clone, Default)]
+pub struct CancelHandle {
+    cancelled: Arc<AtomicBool>,
+    stream: Arc<Mutex<Option<UnixStream>>>,
+    sock_path: Arc<Mutex<Option<PathBuf>>>,
+    use_env_sock: bool,
+}
+
+impl CancelHandle {
+    /// Creates a cancel handle targeting `$GREETD_SOCK`.
+    pub fn for_env() -> Self {
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            stream: Arc::new(Mutex::new(None)),
+            sock_path: Arc::new(Mutex::new(None)),
+            use_env_sock: true,
+        }
+    }
+
+    /// Creates a cancel handle targeting an explicit `greetd` socket path.
+    #[cfg(test)]
+    pub fn for_socket(path: PathBuf) -> Self {
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            stream: Arc::new(Mutex::new(None)),
+            sock_path: Arc::new(Mutex::new(Some(path))),
+            use_env_sock: false,
+        }
+    }
+
+    /// Creates a cancel handle for demo mode without IPC socket cancellation.
+    pub fn demo() -> Self {
+        Self::default()
+    }
+
+    /// Returns `true` once cancellation has been requested.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    fn attach_stream(&self, stream: Option<UnixStream>) {
+        if let Ok(mut guard) = self.stream.lock() {
+            if let Some(s) = stream {
+                if self.is_cancelled() {
+                    let _ = s.shutdown(Shutdown::Both);
+                    *guard = None;
+                } else {
+                    *guard = Some(s);
+                }
+            } else {
+                *guard = None;
+            }
+        }
+    }
+
+    fn resolve_sock_path(&self) -> Option<PathBuf> {
+        if let Ok(guard) = self.sock_path.lock() {
+            if let Some(p) = guard.as_ref() {
+                return Some(p.clone());
+            }
+        }
+        if self.use_env_sock {
+            return std::env::var_os("GREETD_SOCK")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from);
+        }
+        None
+    }
+
+    /// Marks the attempt cancelled and shuts down the active worker socket so any
+    /// blocking read returns immediately.
+    pub fn mark_cancelled_and_shutdown(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        if let Ok(guard) = self.stream.lock() {
+            if let Some(stream) = guard.as_ref() {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+        }
+    }
+
+    /// Cancels an in-flight attempt without blocking the UI thread: shuts down the
+    /// worker's socket, queues a framed `cancel_session` request on the `greetd`
+    /// socket so it precedes any subsequent `create_session`, and drains the reply
+    /// on a short-lived background thread.
+    pub fn cancel_async(&self) {
+        self.mark_cancelled_and_shutdown();
+        if let Some(path) = self.resolve_sock_path() {
+            match send_cancel_request(&path) {
+                Ok(mut stream) => {
+                    std::thread::spawn(move || {
+                        drain_response_with_timeout(&mut stream, Duration::from_millis(500));
+                    });
+                }
+                Err(e) => {
+                    tracing::debug!("greetd cancel_session skipped: {e:#}");
+                }
+            }
+        }
+    }
+}
+
+fn send_cancel_request(path: &Path) -> Result<UnixStream> {
+    let mut stream = UnixStream::connect(path)
+        .with_context(|| format!("failed to connect to greetd socket {}", path.display()))?;
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+    let payload = serde_json::to_vec(&Request::CancelSession)?;
+    let len = u32::try_from(payload.len())
+        .context("greetd request exceeded 4 GiB")?
+        .to_ne_bytes();
+    stream.write_all(&len)?;
+    stream.write_all(&payload)?;
+    stream.flush()?;
+    Ok(stream)
+}
+
+fn drain_response_with_timeout(stream: &mut UnixStream, timeout: Duration) {
+    let _ = stream.set_read_timeout(Some(timeout));
+    let mut len_buf = [0u8; 4];
+    if stream.read_exact(&mut len_buf).is_ok() {
+        let resp_len = u32::from_ne_bytes(len_buf) as usize;
+        if resp_len <= MAX_FRAME_BYTES {
+            let mut buf = vec![0u8; resp_len];
+            let _ = stream.read_exact(&mut buf);
+        }
+    }
+}
+
+/// Sends a best-effort synchronous `cancel_session` request to `greetd` over a fresh
+/// connection with short I/O timeouts so cancellation never hangs.
+#[allow(dead_code)]
+pub fn cancel_session(sock_path: Option<&Path>) -> Result<()> {
+    let path = match sock_path {
+        Some(p) => p.to_path_buf(),
+        None => std::env::var_os("GREETD_SOCK")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .ok_or_else(|| anyhow!("GREETD_SOCK is not set"))?,
+    };
+    let mut stream = send_cancel_request(&path)?;
+    drain_response_with_timeout(&mut stream, Duration::from_millis(500));
+    Ok(())
 }
 
 /// Returns `true` if a PAM `AuthMessage` appears to come from a fingerprint module
@@ -172,37 +324,117 @@ pub fn authenticate_and_start(
 /// Authenticates `username` (optionally with `password`, or `None` for
 /// fingerprint/passwordless login) while streaming PAM `info`/`error` prompts
 /// to `on_prompt` as they arrive.
+#[cfg(test)]
 pub fn authenticate_and_start_with_progress<F>(
     sock_path: Option<&Path>,
     username: &str,
     password: Option<Zeroizing<String>>,
     cmd: Vec<String>,
     env: Vec<String>,
+    on_prompt: F,
+) -> AuthOutcome
+where
+    F: FnMut(AuthPrompt),
+{
+    authenticate_and_start_cancellable(
+        sock_path,
+        username,
+        password,
+        cmd,
+        env,
+        &CancelHandle::default(),
+        on_prompt,
+    )
+}
+
+/// Authenticates `username` (optionally with `password`, or `None` for
+/// fingerprint/passwordless login) while streaming PAM `info`/`error` prompts
+/// to `on_prompt` and honoring cancellation via `cancel`.
+pub fn authenticate_and_start_cancellable<F>(
+    sock_path: Option<&Path>,
+    username: &str,
+    password: Option<Zeroizing<String>>,
+    cmd: Vec<String>,
+    env: Vec<String>,
+    cancel: &CancelHandle,
     mut on_prompt: F,
 ) -> AuthOutcome
 where
     F: FnMut(AuthPrompt),
 {
+    if cancel.is_cancelled() {
+        return AuthOutcome::Cancelled;
+    }
+
     let client = match sock_path {
         Some(p) => GreetdClient::connect(p),
         None => GreetdClient::connect_env(),
     };
     let mut client = match client {
         Ok(c) => c,
-        Err(e) => return AuthOutcome::Error(format!("{e:#}")),
+        Err(e) => {
+            if cancel.is_cancelled() {
+                return AuthOutcome::Cancelled;
+            }
+            return AuthOutcome::Error(format!("{e:#}"));
+        }
     };
+    cancel.attach_stream(client.stream.try_clone().ok());
+    if cancel.is_cancelled() {
+        cancel.attach_stream(None);
+        return AuthOutcome::Cancelled;
+    }
 
+    let outcome = authenticate_loop(
+        &mut client,
+        username,
+        password,
+        cmd,
+        env,
+        cancel,
+        &mut on_prompt,
+    );
+    cancel.attach_stream(None);
+    outcome
+}
+
+fn authenticate_loop<F>(
+    client: &mut GreetdClient,
+    username: &str,
+    password: Option<Zeroizing<String>>,
+    cmd: Vec<String>,
+    env: Vec<String>,
+    cancel: &CancelHandle,
+    on_prompt: &mut F,
+) -> AuthOutcome
+where
+    F: FnMut(AuthPrompt),
+{
     let mut resp = match client.send(&Request::CreateSession { username }) {
         Ok(r) => r,
-        Err(e) => return AuthOutcome::Error(format!("create_session failed: {e:#}")),
+        Err(e) => {
+            if cancel.is_cancelled() {
+                return AuthOutcome::Cancelled;
+            }
+            return AuthOutcome::Error(format!("create_session failed: {e:#}"));
+        }
     };
 
     let mut sent_password = false;
     let mut last_prompt: Option<String> = None;
     loop {
+        if cancel.is_cancelled() {
+            drop(password);
+            client.cancel_quietly();
+            return AuthOutcome::Cancelled;
+        }
         match resp {
             Response::Success => {
                 drop(password);
+                if cancel.is_cancelled() {
+                    client.cancel_quietly();
+                    return AuthOutcome::Cancelled;
+                }
                 return match client.send(&Request::StartSession { cmd, env }) {
                     Ok(Response::Success) => AuthOutcome::Started,
                     Ok(Response::Error {
@@ -223,6 +455,9 @@ where
                         ))
                     }
                     Err(e) => {
+                        if cancel.is_cancelled() {
+                            return AuthOutcome::Cancelled;
+                        }
                         client.cancel_quietly();
                         AuthOutcome::Error(format!("start_session failed: {e:#}"))
                     }
@@ -283,10 +518,18 @@ where
                         None
                     }
                 };
+                if cancel.is_cancelled() {
+                    drop(password);
+                    client.cancel_quietly();
+                    return AuthOutcome::Cancelled;
+                }
                 resp = match client.send(&Request::PostAuthMessageResponse { response: answer }) {
                     Ok(r) => r,
                     Err(e) => {
                         drop(password);
+                        if cancel.is_cancelled() {
+                            return AuthOutcome::Cancelled;
+                        }
                         client.cancel_quietly();
                         return AuthOutcome::Error(format!("auth response failed: {e:#}"));
                     }
@@ -621,5 +864,71 @@ mod tests {
         assert!(is_fingerprint_message("pam_fprintd: verification failed"));
         assert!(!is_fingerprint_message("Password:"));
         assert!(!is_fingerprint_message("Last login: today"));
+    }
+
+    #[test]
+    fn cancel_handle_unblocks_fingerprint_wait_and_sends_cancel_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("greetd.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let (prompt_tx, prompt_rx) = std::sync::mpsc::channel();
+        let (cancelled_tx, cancelled_rx) = std::sync::mpsc::channel();
+
+        let srv = thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            let r1 = read_msg(&mut s1);
+            assert_eq!(r1["type"], "create_session");
+            write_json(
+                &mut s1,
+                serde_json::json!({
+                    "type": "auth_message",
+                    "auth_message_type": "info",
+                    "auth_message": "Place your right index finger on the fingerprint reader"
+                }),
+            );
+            let ack = read_msg(&mut s1);
+            assert_eq!(ack["type"], "post_auth_message_response");
+
+            // Simulate pam_fprintd waiting for a finger touch while a second connection
+            // delivers cancel_session.
+            let (mut s2, _) = listener.accept().unwrap();
+            let cancel_req = read_msg(&mut s2);
+            assert_eq!(cancel_req["type"], "cancel_session");
+            write_json(&mut s2, serde_json::json!({ "type": "success" }));
+            let _ = cancelled_tx.send(());
+        });
+
+        let cancel = CancelHandle::for_socket(sock.clone());
+        let cancel_worker = cancel.clone();
+        let sock_worker = sock.clone();
+        let worker = thread::spawn(move || {
+            authenticate_and_start_cancellable(
+                Some(&sock_worker),
+                "alice",
+                Some(Zeroizing::new("secret".to_owned())),
+                vec!["conchy-session".to_owned()],
+                vec![],
+                &cancel_worker,
+                move |p| {
+                    let _ = prompt_tx.send(p);
+                },
+            )
+        });
+
+        let prompt = prompt_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected fingerprint prompt");
+        assert!(prompt.is_fingerprint);
+
+        // Cancel while PAM is waiting for finger touch.
+        cancel.cancel_async();
+
+        cancelled_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("mock greetd should receive cancel_session");
+        let outcome = worker.join().unwrap();
+        assert_eq!(outcome, AuthOutcome::Cancelled);
+        srv.join().unwrap();
     }
 }

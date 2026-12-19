@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Result};
 use conchy_lock_ui::{
     background, clock_strings, render_frame_xrgb, Background, LockConfig, Palette, PasswordInput,
-    RgbaImage, Scene, SceneOptions, StatusHint,
+    Phase, RgbaImage, Scene, SceneOptions, StatusHint,
 };
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
@@ -84,6 +84,168 @@ enum PowerOutcome {
     Err(String),
 }
 
+struct TaggedAuthEvent {
+    gen: u64,
+    event: AuthEvent,
+}
+
+#[derive(Default)]
+struct AuthSessionState {
+    gen: u64,
+    active: Option<greetd::CancelHandle>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyOutcome {
+    Ignored,
+    Redraw,
+    Submit,
+    CancelAuth,
+    CycleUser,
+    CycleSession,
+    SwitchLayout,
+    Power(PowerAction),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthUiEffect {
+    Ignored,
+    Redraw,
+    Started,
+}
+
+fn classify_key(
+    input: &mut PasswordInput,
+    keysym: Keysym,
+    utf8: Option<&str>,
+    now: Instant,
+) -> KeyOutcome {
+    if input.ui().phase == Phase::Checking {
+        return if keysym == Keysym::Escape {
+            KeyOutcome::CancelAuth
+        } else {
+            KeyOutcome::Ignored
+        };
+    }
+    if input.is_locked_for_input() {
+        return KeyOutcome::Ignored;
+    }
+    match keysym {
+        Keysym::Return | Keysym::KP_Enter => KeyOutcome::Submit,
+        Keysym::Tab | Keysym::F1 => KeyOutcome::CycleUser,
+        Keysym::F2 => KeyOutcome::CycleSession,
+        Keysym::F3 => KeyOutcome::SwitchLayout,
+        Keysym::F10 => KeyOutcome::Power(PowerAction::PowerOff),
+        Keysym::F11 => KeyOutcome::Power(PowerAction::Reboot),
+        Keysym::BackSpace => {
+            if input.backspace() {
+                KeyOutcome::Redraw
+            } else {
+                KeyOutcome::Ignored
+            }
+        }
+        Keysym::Escape => {
+            if input.clear() {
+                KeyOutcome::Redraw
+            } else {
+                KeyOutcome::Ignored
+            }
+        }
+        _ => {
+            if let Some(text) = utf8 {
+                if input.push_text(text, now) {
+                    return KeyOutcome::Redraw;
+                }
+            }
+            KeyOutcome::Ignored
+        }
+    }
+}
+
+fn cancel_in_flight_auth(
+    input: &mut PasswordInput,
+    auth: &mut AuthSessionState,
+    now: Instant,
+) -> bool {
+    if input.ui().phase != Phase::Checking {
+        return false;
+    }
+    auth.gen = auth.gen.wrapping_add(1);
+    if let Some(handle) = auth.active.take() {
+        handle.cancel_async();
+    }
+    input.cancel_checking(now);
+    input.ui_mut().message = None;
+    input.set_hint(Some(StatusHint::info(
+        "Authentication cancelled — enter password",
+    )));
+    true
+}
+
+fn apply_auth_event(
+    tagged: TaggedAuthEvent,
+    input: &mut PasswordInput,
+    auth: &mut AuthSessionState,
+    now: Instant,
+) -> AuthUiEffect {
+    if tagged.gen != auth.gen {
+        return AuthUiEffect::Ignored;
+    }
+    if matches!(tagged.event, AuthEvent::Finished(_)) {
+        auth.active = None;
+    }
+    match tagged.event {
+        AuthEvent::Prompt(prompt) => {
+            let hint = if prompt.is_error {
+                StatusHint::warn(prompt.message)
+            } else {
+                StatusHint::info(prompt.message)
+            };
+            if input.set_hint(Some(hint)) {
+                AuthUiEffect::Redraw
+            } else {
+                AuthUiEffect::Ignored
+            }
+        }
+        AuthEvent::Finished(AuthOutcome::Started) => {
+            input.set_hint(None);
+            input.finish_success(now);
+            AuthUiEffect::Started
+        }
+        AuthEvent::Finished(AuthOutcome::PasswordRequired(reason)) => {
+            input.cancel_checking(now);
+            let hint = match reason {
+                Some(msg) if greetd::is_fingerprint_message(&msg) => {
+                    StatusHint::warn(format!("{msg} — enter password"))
+                }
+                Some(msg) => StatusHint::info(msg),
+                None => StatusHint::info("Enter password"),
+            };
+            input.set_hint(Some(hint));
+            AuthUiEffect::Redraw
+        }
+        AuthEvent::Finished(AuthOutcome::Cancelled) => {
+            input.cancel_checking(now);
+            input.ui_mut().message = None;
+            input.set_hint(Some(StatusHint::info(
+                "Authentication cancelled — enter password",
+            )));
+            AuthUiEffect::Redraw
+        }
+        AuthEvent::Finished(AuthOutcome::Denied(msg)) => {
+            input.set_hint(None);
+            input.finish_failure(Some(msg), now);
+            AuthUiEffect::Redraw
+        }
+        AuthEvent::Finished(AuthOutcome::Error(msg)) => {
+            tracing::error!("greetd error: {msg}");
+            input.set_hint(None);
+            input.finish_failure(Some(msg), now);
+            AuthUiEffect::Redraw
+        }
+    }
+}
+
 struct GreetApp {
     qh: QueueHandle<GreetApp>,
     loop_handle: LoopHandle<'static, GreetApp>,
@@ -117,7 +279,8 @@ struct GreetApp {
     layouts: LayoutTracker,
     state_path: std::path::PathBuf,
 
-    auth_tx: channel::Sender<AuthEvent>,
+    auth_tx: channel::Sender<TaggedAuthEvent>,
+    auth_state: AuthSessionState,
     power_tx: channel::Sender<PowerOutcome>,
 
     exit: bool,
@@ -160,7 +323,7 @@ pub fn run(opts: Options) -> Result<()> {
     let mut layouts = LayoutTracker::default();
     layouts.refresh_from_wm();
 
-    let (auth_tx, auth_rx) = channel::channel::<AuthEvent>();
+    let (auth_tx, auth_rx) = channel::channel::<TaggedAuthEvent>();
     loop_handle
         .insert_source(auth_rx, |ev, _, app| {
             if let ChannelEvent::Msg(res) = ev {
@@ -228,6 +391,7 @@ pub fn run(opts: Options) -> Result<()> {
         layouts,
         state_path,
         auth_tx,
+        auth_state: AuthSessionState::default(),
         power_tx,
         exit: false,
         exit_error: None,
@@ -525,33 +689,20 @@ impl GreetApp {
     }
 
     fn handle_key(&mut self, ev: KeyEvent) {
-        if self.input.is_locked_for_input() {
-            return;
-        }
-        match ev.keysym {
-            Keysym::Return | Keysym::KP_Enter => self.submit(),
-            Keysym::Tab | Keysym::F1 => self.cycle_user(),
-            Keysym::F2 => self.cycle_session(),
-            Keysym::F3 => self.switch_layout(),
-            Keysym::F10 => self.trigger_power(PowerAction::PowerOff),
-            Keysym::F11 => self.trigger_power(PowerAction::Reboot),
-            Keysym::BackSpace => {
-                if self.input.backspace() {
+        let now = Instant::now();
+        match classify_key(&mut self.input, ev.keysym, ev.utf8.as_deref(), now) {
+            KeyOutcome::Ignored => {}
+            KeyOutcome::Redraw => self.redraw_all(),
+            KeyOutcome::Submit => self.submit(),
+            KeyOutcome::CancelAuth => {
+                if cancel_in_flight_auth(&mut self.input, &mut self.auth_state, now) {
                     self.redraw_all();
                 }
             }
-            Keysym::Escape => {
-                if self.input.clear() {
-                    self.redraw_all();
-                }
-            }
-            _ => {
-                if let Some(text) = ev.utf8 {
-                    if self.input.push_text(&text, Instant::now()) {
-                        self.redraw_all();
-                    }
-                }
-            }
+            KeyOutcome::CycleUser => self.cycle_user(),
+            KeyOutcome::CycleSession => self.cycle_session(),
+            KeyOutcome::SwitchLayout => self.switch_layout(),
+            KeyOutcome::Power(action) => self.trigger_power(action),
         }
     }
 
@@ -569,6 +720,15 @@ impl GreetApp {
             return;
         };
 
+        self.auth_state.gen = self.auth_state.gen.wrapping_add(1);
+        let gen = self.auth_state.gen;
+        let cancel = if demo {
+            greetd::CancelHandle::demo()
+        } else {
+            greetd::CancelHandle::for_env()
+        };
+        self.auth_state.active = Some(cancel.clone());
+
         let username = self.current_user().username.clone();
         let session = self.current_session().clone();
         let cmd = session.cmd.clone();
@@ -578,43 +738,44 @@ impl GreetApp {
         std::thread::spawn(move || {
             let outcome = if demo {
                 std::thread::sleep(Duration::from_millis(250));
-                if pw.as_deref().map(String::as_str) == Some("demo") {
+                if cancel.is_cancelled() {
+                    AuthOutcome::Cancelled
+                } else if pw.as_deref().map(String::as_str) == Some("demo") {
                     AuthOutcome::Started
                 } else {
                     AuthOutcome::Denied("Incorrect password (demo accepts \"demo\")".to_owned())
                 }
             } else {
                 let prompt_tx = tx.clone();
-                greetd::authenticate_and_start_with_progress(
+                greetd::authenticate_and_start_cancellable(
                     None,
                     &username,
                     pw,
                     cmd,
                     env,
+                    &cancel,
                     move |prompt| {
-                        let _ = prompt_tx.send(AuthEvent::Prompt(prompt));
+                        let _ = prompt_tx.send(TaggedAuthEvent {
+                            gen,
+                            event: AuthEvent::Prompt(prompt),
+                        });
                     },
                 )
             };
-            let _ = tx.send(AuthEvent::Finished(outcome));
+            let _ = tx.send(TaggedAuthEvent {
+                gen,
+                event: AuthEvent::Finished(outcome),
+            });
         });
         self.redraw_all();
     }
 
-    fn on_auth(&mut self, ev: AuthEvent) {
+    fn on_auth(&mut self, ev: TaggedAuthEvent) {
         let now = Instant::now();
-        match ev {
-            AuthEvent::Prompt(prompt) => {
-                let hint = if prompt.is_error {
-                    StatusHint::warn(prompt.message)
-                } else {
-                    StatusHint::info(prompt.message)
-                };
-                if self.input.set_hint(Some(hint)) {
-                    self.redraw_all();
-                }
-            }
-            AuthEvent::Finished(AuthOutcome::Started) => {
+        match apply_auth_event(ev, &mut self.input, &mut self.auth_state, now) {
+            AuthUiEffect::Ignored => {}
+            AuthUiEffect::Redraw => self.redraw_all(),
+            AuthUiEffect::Started => {
                 save_state(
                     &self.state_path,
                     &GreeterState {
@@ -622,33 +783,8 @@ impl GreetApp {
                         last_session: Some(self.current_session().id.clone()),
                     },
                 );
-                self.input.set_hint(None);
-                self.input.finish_success(now);
                 self.redraw_all();
                 self.exit = true;
-            }
-            AuthEvent::Finished(AuthOutcome::PasswordRequired(reason)) => {
-                self.input.cancel_checking(now);
-                let hint = match reason {
-                    Some(msg) if greetd::is_fingerprint_message(&msg) => {
-                        StatusHint::warn(format!("{msg} — enter password"))
-                    }
-                    Some(msg) => StatusHint::info(msg),
-                    None => StatusHint::info("Enter password"),
-                };
-                self.input.set_hint(Some(hint));
-                self.redraw_all();
-            }
-            AuthEvent::Finished(AuthOutcome::Denied(msg)) => {
-                self.input.set_hint(None);
-                self.input.finish_failure(Some(msg), now);
-                self.redraw_all();
-            }
-            AuthEvent::Finished(AuthOutcome::Error(msg)) => {
-                tracing::error!("greetd error: {msg}");
-                self.input.set_hint(None);
-                self.input.finish_failure(Some(msg), now);
-                self.redraw_all();
             }
         }
     }
@@ -1026,3 +1162,176 @@ delegate_layer!(GreetApp);
 delegate_xdg_shell!(GreetApp);
 delegate_xdg_window!(GreetApp);
 delegate_registry!(GreetApp);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    fn read_msg(stream: &mut UnixStream) -> serde_json::Value {
+        let mut len_buf = [0u8; 4];
+        stream.read_exact(&mut len_buf).unwrap();
+        let len = u32::from_ne_bytes(len_buf) as usize;
+        let mut body = vec![0u8; len];
+        stream.read_exact(&mut body).unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    fn write_json(stream: &mut UnixStream, v: serde_json::Value) {
+        let bytes = serde_json::to_vec(&v).unwrap();
+        let len = (bytes.len() as u32).to_ne_bytes();
+        stream.write_all(&len).unwrap();
+        stream.write_all(&bytes).unwrap();
+        stream.flush().unwrap();
+    }
+
+    #[test]
+    fn escape_during_active_pam_wait_cancels_greetd_and_unlocks_password_input() {
+        let now = Instant::now();
+        let mut input = PasswordInput::new("12:00".into(), "Monday, 1 June".into(), now);
+        assert!(input.push_text("s3cr3t", now));
+        let pw = input.begin_submit(now).expect("submitted password");
+        assert!(input.is_locked_for_input());
+        assert_eq!(input.ui().phase, Phase::Checking);
+
+        // Non-Escape keys remain blocked while authentication is in flight.
+        assert_eq!(
+            classify_key(&mut input, Keysym::a, Some("a"), now),
+            KeyOutcome::Ignored
+        );
+        assert_eq!(
+            classify_key(&mut input, Keysym::Return, None, now),
+            KeyOutcome::Ignored
+        );
+
+        // Set up a mock greetd socket that blocks after emitting a fingerprint prompt.
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("greetd.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let (prompt_tx, prompt_rx) = std::sync::mpsc::channel();
+        let (cancelled_tx, cancelled_rx) = std::sync::mpsc::channel();
+        let srv = std::thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            let _ = read_msg(&mut s1);
+            write_json(
+                &mut s1,
+                serde_json::json!({
+                    "type": "auth_message",
+                    "auth_message_type": "info",
+                    "auth_message": "Place your right index finger on the fingerprint reader"
+                }),
+            );
+            let _ = read_msg(&mut s1);
+
+            let (mut s2, _) = listener.accept().unwrap();
+            let cancel_req = read_msg(&mut s2);
+            assert_eq!(cancel_req["type"], "cancel_session");
+            write_json(&mut s2, serde_json::json!({ "type": "success" }));
+            let _ = cancelled_tx.send(());
+        });
+
+        let cancel = greetd::CancelHandle::for_socket(sock.clone());
+        let mut auth = AuthSessionState {
+            gen: 1,
+            active: Some(cancel.clone()),
+        };
+
+        let sock_worker = sock.clone();
+        let cancel_worker = cancel.clone();
+        let worker = std::thread::spawn(move || {
+            greetd::authenticate_and_start_cancellable(
+                Some(&sock_worker),
+                "alice",
+                Some(pw),
+                vec!["conchy-session".to_owned()],
+                vec![],
+                &cancel_worker,
+                move |p| {
+                    let _ = prompt_tx.send(p);
+                },
+            )
+        });
+
+        let prompt = prompt_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected PAM fingerprint prompt");
+        assert_eq!(
+            apply_auth_event(
+                TaggedAuthEvent {
+                    gen: 1,
+                    event: AuthEvent::Prompt(prompt),
+                },
+                &mut input,
+                &mut auth,
+                now,
+            ),
+            AuthUiEffect::Redraw
+        );
+        assert!(input.is_locked_for_input());
+
+        // Pressing Escape while PAM is waiting returns CancelAuth.
+        assert_eq!(
+            classify_key(&mut input, Keysym::Escape, None, now),
+            KeyOutcome::CancelAuth
+        );
+        assert!(cancel_in_flight_auth(&mut input, &mut auth, now));
+
+        // Password input is immediately unlocked with a clear status message and 0 failed attempts.
+        assert!(!input.is_locked_for_input());
+        assert_eq!(input.ui().phase, Phase::Idle);
+        assert_eq!(input.ui().attempts, 0);
+        assert_eq!(
+            input.ui().hint,
+            Some(StatusHint::info(
+                "Authentication cancelled — enter password"
+            ))
+        );
+
+        // User can immediately type a password again.
+        assert_eq!(
+            classify_key(&mut input, Keysym::x, Some("x"), now),
+            KeyOutcome::Redraw
+        );
+        assert_eq!(input.ui().len, 1);
+
+        // Mock greetd received cancel_session and the worker finished with Cancelled.
+        cancelled_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("cancel_session must be delivered to greetd");
+        let worker_outcome = worker.join().unwrap();
+        assert_eq!(worker_outcome, AuthOutcome::Cancelled);
+
+        // Late event from the cancelled generation must not clobber the new UI state.
+        assert_eq!(
+            apply_auth_event(
+                TaggedAuthEvent {
+                    gen: 1,
+                    event: AuthEvent::Finished(AuthOutcome::Denied("stale".to_owned())),
+                },
+                &mut input,
+                &mut auth,
+                now,
+            ),
+            AuthUiEffect::Ignored
+        );
+        assert_eq!(input.ui().phase, Phase::Idle);
+        assert_eq!(input.ui().len, 1);
+        assert_eq!(input.ui().attempts, 0);
+
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn escape_is_ignored_after_auth_already_succeeded() {
+        let now = Instant::now();
+        let mut input = PasswordInput::new("12:00".into(), "Monday, 1 June".into(), now);
+        input.finish_success(now);
+        assert!(input.is_locked_for_input());
+        assert_eq!(
+            classify_key(&mut input, Keysym::Escape, None, now),
+            KeyOutcome::Ignored
+        );
+    }
+}
