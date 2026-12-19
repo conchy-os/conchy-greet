@@ -424,6 +424,24 @@ pub fn run(opts: Options) -> Result<()> {
         }
     }
 
+    // Ask PAM once on arrival. An empty attempt never supplies a password.
+    if !opts.demo
+        && std::env::var_os("GREETD_SOCK").is_some()
+        && std::fs::read_to_string("/etc/pam.d/greetd").is_ok_and(|stack| {
+            stack.lines().any(|line| {
+                matches!(
+                    line.split_whitespace()
+                        .take(3)
+                        .collect::<Vec<_>>()
+                        .as_slice(),
+                    ["auth" | "-auth", "sufficient", "pam_fprintd.so"]
+                )
+            })
+        })
+    {
+        app.submit();
+    }
+
     while !app.exit {
         event_loop.dispatch(None, &mut app)?;
         app.draw_dirty();
@@ -1234,7 +1252,7 @@ mod tests {
                     "auth_message": "Place your right index finger on the fingerprint reader"
                 }),
             );
-            let _ = read_msg(&mut s1);
+            // Cancellation can close the first socket before the prompt acknowledgement.
 
             let (mut s2, _) = listener.accept().unwrap();
             let cancel_req = read_msg(&mut s2);
