@@ -873,6 +873,7 @@ mod tests {
         let listener = UnixListener::bind(&sock).unwrap();
 
         let (prompt_tx, prompt_rx) = std::sync::mpsc::channel();
+        let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
         let (cancelled_tx, cancelled_rx) = std::sync::mpsc::channel();
 
         let srv = thread::spawn(move || {
@@ -889,6 +890,9 @@ mod tests {
             );
             let ack = read_msg(&mut s1);
             assert_eq!(ack["type"], "post_auth_message_response");
+            // Signal that the client has acknowledged the info prompt and is now blocked
+            // waiting on pam_fprintd.
+            let _ = waiting_tx.send(());
 
             // Simulate pam_fprintd waiting for a finger touch while a second connection
             // delivers cancel_session.
@@ -920,6 +924,9 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("expected fingerprint prompt");
         assert!(prompt.is_fingerprint);
+        waiting_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker should acknowledge info prompt before blocking");
 
         // Cancel while PAM is waiting for finger touch.
         cancel.cancel_async();
