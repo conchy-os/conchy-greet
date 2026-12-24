@@ -292,6 +292,8 @@ struct GreetApp {
 
     auth_tx: channel::Sender<TaggedAuthEvent>,
     auth_state: AuthSessionState,
+    fp_retries_remaining: usize,
+    fp_retry_timer: Option<smithay_client_toolkit::reexports::calloop::RegistrationToken>,
     power_tx: channel::Sender<PowerOutcome>,
 
     exit: bool,
@@ -308,13 +310,6 @@ pub fn run(opts: Options) -> Result<()> {
         .insert(loop_handle.clone())
         .map_err(|e| anyhow!("wayland source: {e}"))?;
 
-    let mut cfg = LockConfig::load();
-    if let Some(w) = opts.wallpaper {
-        cfg.wallpaper = Some(w);
-    }
-    let pal = Palette::load();
-    let wallpaper = background::load_wallpaper(&cfg);
-
     let users = list_users();
     let sessions = list_sessions();
     let state_path = default_state_path();
@@ -330,6 +325,17 @@ pub fn run(opts: Options) -> Result<()> {
         .as_deref()
         .and_then(|id| sessions.iter().position(|s| s.id == id))
         .unwrap_or(0);
+
+    let initial_username = users
+        .get(user_idx)
+        .map(|u| u.username.as_str())
+        .unwrap_or("");
+    let mut cfg = LockConfig::load_for_greeter_user(initial_username);
+    if let Some(w) = opts.wallpaper {
+        cfg.wallpaper = Some(w);
+    }
+    let pal = Palette::load_for_greeter_user(initial_username);
+    let wallpaper = background::load_wallpaper(&cfg);
 
     let mut layouts = LayoutTracker::default();
     layouts.refresh_from_wm();
@@ -403,6 +409,8 @@ pub fn run(opts: Options) -> Result<()> {
         state_path,
         auth_tx,
         auth_state: AuthSessionState::default(),
+        fp_retries_remaining: 4,
+        fp_retry_timer: None,
         power_tx,
         exit: false,
         exit_error: None,
@@ -659,17 +667,50 @@ impl GreetApp {
         }
     }
 
+    fn cancel_fp_retry(&mut self) {
+        if let Some(tok) = self.fp_retry_timer.take() {
+            self.loop_handle.remove(tok);
+        }
+    }
+
+    fn schedule_fp_retry(&mut self) {
+        self.cancel_fp_retry();
+        let timer = Timer::from_duration(Duration::from_millis(1500));
+        match self.loop_handle.insert_source(timer, |_, _, app| {
+            app.fp_retry_timer = None;
+            if !app.exit
+                && app.input.ui().phase != Phase::Checking
+                && !app.input.is_locked_for_input()
+                && app.input.ui().len == 0
+            {
+                app.submit();
+            }
+            TimeoutAction::Drop
+        }) {
+            Ok(tok) => self.fp_retry_timer = Some(tok),
+            Err(e) => tracing::warn!("failed to schedule fingerprint retry timer: {e}"),
+        }
+    }
+
     fn cycle_user(&mut self) {
         if self.users.len() <= 1 || self.input.is_locked_for_input() {
             return;
         }
+        self.cancel_fp_retry();
+        self.fp_retries_remaining = 4;
         self.user_idx = (self.user_idx + 1) % self.users.len();
         self.input.clear();
         self.input.ui_mut().message = None;
         self.input.set_hint(None);
         let u = self.users[self.user_idx].clone();
+        self.cfg = LockConfig::load_for_greeter_user(&u.username);
+        self.pal = Palette::load_for_greeter_user(&u.username);
+        self.wallpaper = background::load_wallpaper(&self.cfg);
         let label = u.label().to_owned();
-        self.scene.set_user(label, u.avatar);
+        self.scene = Scene::with_options(self.pal.clone(), SceneOptions::greeter(label, u.avatar));
+        for s in &mut self.surfs {
+            s.bg = None;
+        }
         self.redraw_all();
     }
 
@@ -721,9 +762,16 @@ impl GreetApp {
         let now = Instant::now();
         match classify_key(&mut self.input, ev.keysym, ev.utf8.as_deref(), now) {
             KeyOutcome::Ignored => {}
-            KeyOutcome::Redraw => self.redraw_all(),
-            KeyOutcome::Submit => self.submit(),
+            KeyOutcome::Redraw => {
+                self.cancel_fp_retry();
+                self.redraw_all();
+            }
+            KeyOutcome::Submit => {
+                self.cancel_fp_retry();
+                self.submit();
+            }
             KeyOutcome::CancelAuth => {
+                self.cancel_fp_retry();
                 if cancel_in_flight_auth(&mut self.input, &mut self.auth_state, now) {
                     self.redraw_all();
                 }
@@ -801,10 +849,28 @@ impl GreetApp {
 
     fn on_auth(&mut self, ev: TaggedAuthEvent) {
         let now = Instant::now();
+        let should_retry_fp = matches!(
+            &ev.event,
+            AuthEvent::Finished(AuthOutcome::PasswordRequired(Some(msg)))
+                if greetd::is_fingerprint_message(msg)
+        ) && ev.gen == self.auth_state.gen
+            && self.fp_retries_remaining > 0
+            && self.input.ui().len == 0;
+
         match apply_auth_event(ev, &mut self.input, &mut self.auth_state, now) {
             AuthUiEffect::Ignored => {}
-            AuthUiEffect::Redraw => self.redraw_all(),
+            AuthUiEffect::Redraw => {
+                if should_retry_fp {
+                    self.fp_retries_remaining -= 1;
+                    self.input.set_hint(Some(StatusHint::warn(
+                        "Fingerprint did not match — lift finger & try again (or type password)",
+                    )));
+                    self.schedule_fp_retry();
+                }
+                self.redraw_all();
+            }
             AuthUiEffect::Started => {
+                self.cancel_fp_retry();
                 save_state(
                     &self.state_path,
                     &GreeterState {

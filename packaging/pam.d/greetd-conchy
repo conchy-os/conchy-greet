@@ -3,7 +3,7 @@
 # Tries fingerprint authentication via fprintd first; falls back cleanly to
 # password authentication via pam_unix.so when no fingerprint reader or
 # enrolled print is available, or if fingerprint verification fails.
-auth        sufficient  pam_fprintd.so
+auth        sufficient  pam_fprintd.so max-tries=1
 auth        required    pam_unix.so try_first_pass nullok
 account     required    pam_unix.so
 password    required    pam_unix.so
