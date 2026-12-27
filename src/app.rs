@@ -788,7 +788,10 @@ impl GreetApp {
         let demo = self.demo && std::env::var_os("GREETD_SOCK").is_none();
         let pw = if let Some(pw) = self.input.begin_submit(now) {
             Some(pw)
-        } else if !demo && self.input.begin_empty_submit(now) {
+        } else if !demo
+            && !conchy_lock_ui::input::password_only()
+            && self.input.begin_empty_submit(now)
+        {
             // Allow Enter on an empty password pill to trigger fingerprint / passwordless PAM.
             self.input
                 .set_hint(Some(StatusHint::info("Checking fingerprint…")));
